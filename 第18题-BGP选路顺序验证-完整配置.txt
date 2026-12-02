@@ -1,0 +1,414 @@
+========================================================================
+第 18 题 · BGP 选路顺序：一条路由怎么被逐位比出来（L2 · 综合）
+完成日期：2026-12-02
+拓扑基础：独立三台路由器，双 eBGP 邻居（全部用 LoopBack 建邻居）
+本题新增：把选路第 1、2、4、5、6 位逐个验证一遍，整理成对照表
+========================================================================
+
+
+一、实验目标
+------------------------------------------------------------------------
+
+前面第 12、14、17 题每次只考一个属性，考完就撤。
+
+今天换一种练法：**先造一条完全等价的路径，然后一次只改一个属性，
+看 Best 标记是怎么一步步搬家、又怎么一步步搬回来的。**
+
+要证明的不是"某个属性有用"，而是这件事：
+
+  属性是按固定顺序逐位比较的，**前一位分出胜负，后面所有位都不再参与**。
+  所以做选路实验必须"一次只让一个属性不同"，否则你看到的胜负
+  可能来自你根本没打算验证的那一位。
+
+本题验证 5 个属性，对应选路顺序的第 1、2、4、5、6 位。
+
+
+二、拓扑
+------------------------------------------------------------------------
+
+        AS 100                    AS 200
+       ┌──────┐  10.0.12.0/24  ┌──────┐
+       │  AR1 │────────────────│  AR2 │  Lo1 8.8.8.8/24  ← 业务网段
+       │1.1.1.1│                │2.2.2.2│
+       └──┬───┘                 └──────┘
+          │ 10.0.13.0/24
+       ┌──┴───┐
+       │  AR3 │  Lo1 8.8.8.9/24  ← 同网段、不同地址，模拟"两端都有出口"
+       │3.3.3.3│
+       └──────┘
+        AS 300
+
+  ★ AR2 和 AR3 之间**没有直连**，也不需要建邻居。
+  ★ 两台都用 LoopBack0 与 AR1 建 eBGP 邻居，所以必须加 ebgp-max-hop 2。
+
+
+三、地址规划
+------------------------------------------------------------------------
+
+  设备  接口/环回        IP / 掩码          说明
+  ───────────────────────────────────────────────────────────
+  AR1   GE0/0/0          10.0.12.1/24       接 AR2
+  AR1   GE0/0/1          10.0.13.1/24       接 AR3
+  AR1   LoopBack0        1.1.1.1/32         建邻居用
+  AR2   GE0/0/0          10.0.12.2/24       接 AR1
+  AR2   LoopBack0        2.2.2.2/32         建邻居 + Router ID
+  AR2   LoopBack1        8.8.8.8/24         业务网段（被测）
+  AR3   GE0/0/0          10.0.13.3/24       接 AR1
+  AR3   LoopBack0        3.3.3.3/32         建邻居 + Router ID
+  AR3   LoopBack1        8.8.8.9/24         业务网段（同一网段，另一地址）
+
+  ★ 为什么 AR3 的 LoopBack1 必须写 /24：
+    下面要用 network 宣告 8.8.8.0 255.255.255.0。
+    network 是"拿这个网段去路由表里找完全匹配的条目"，
+    如果环回写成 /32，表里只有 8.8.8.9/32，与 /24 匹配不上，
+    命令不报错，但一条路由也不会注入 BGP（静默失效）。
+
+  ★ 为什么两台都配 8.8.8.x：
+    模拟"这个业务网段在两个 AS 里各有一个出口"，
+    这样 AR1 才会收到两条到达同一个网段的路径，才有比较的对象。
+
+
+四、最终配置（save 后实抓）
+------------------------------------------------------------------------
+
+【AR1】AS 100
+------------------------------------------------------------------------
+sysname AR1
+#
+interface GigabitEthernet0/0/0
+ ip address 10.0.12.1 255.255.255.0
+#
+interface GigabitEthernet0/0/1
+ ip address 10.0.13.1 255.255.255.0
+#
+interface LoopBack0
+ ip address 1.1.1.1 255.255.255.255
+#
+ip route-static 2.2.2.2 255.255.255.255 10.0.12.2
+ip route-static 3.3.3.3 255.255.255.255 10.0.13.3
+#
+bgp 100
+ router-id 1.1.1.1
+ peer 2.2.2.2 as-number 200
+ peer 2.2.2.2 connect-interface LoopBack0
+ peer 2.2.2.2 ebgp-max-hop 2
+ peer 3.3.3.3 as-number 300
+ peer 3.3.3.3 connect-interface LoopBack0
+ peer 3.3.3.3 ebgp-max-hop 2
+ #
+ ipv4-family unicast
+  peer 2.2.2.2 enable
+  peer 3.3.3.3 enable
+#
+
+
+【AR2】AS 200
+------------------------------------------------------------------------
+sysname AR2
+#
+interface GigabitEthernet0/0/0
+ ip address 10.0.12.2 255.255.255.0
+#
+interface LoopBack0
+ ip address 2.2.2.2 255.255.255.255
+#
+interface LoopBack1
+ ip address 8.8.8.8 255.255.255.0
+#
+ip route-static 1.1.1.1 255.255.255.255 10.0.12.1
+#
+bgp 200
+ router-id 2.2.2.2
+ peer 1.1.1.1 as-number 100
+ peer 1.1.1.1 connect-interface LoopBack0
+ peer 1.1.1.1 ebgp-max-hop 2
+ #
+ ipv4-family unicast
+  undo synchronization
+  network 8.8.8.0 255.255.255.0
+  peer 1.1.1.1 enable
+  peer 1.1.1.1 route-policy AS4 export      ← 第 6 步用，做完撤销
+#
+
+
+【AR3】AS 300
+------------------------------------------------------------------------
+sysname AR3
+#
+interface GigabitEthernet0/0/0
+ ip address 10.0.13.3 255.255.255.0
+#
+interface LoopBack0
+ ip address 3.3.3.3 255.255.255.255
+#
+interface LoopBack1
+ ip address 8.8.8.9 255.255.255.0
+#
+ip route-static 1.1.1.1 255.255.255.255 10.0.13.1
+#
+bgp 300
+ router-id 3.3.3.3                         ← 必须显式配，否则自动取 8.8.8.9
+ peer 1.1.1.1 as-number 100
+ peer 1.1.1.1 connect-interface LoopBack0
+ peer 1.1.1.1 ebgp-max-hop 2
+ #
+ ipv4-family unicast
+  undo synchronization
+  network 8.8.8.0 255.255.255.0
+  peer 1.1.1.1 enable
+#
+
+
+五、实测过程（每一步的真实回显）
+------------------------------------------------------------------------
+
+【第 1 步】基线：两条路径互相打平，胜负交给 Router ID
+------------------------------------------------------------------------
+AR1 上 display bgp routing-table 8.8.8.0：
+
+  From: 2.2.2.2   AS-path 200, origin igp, MED 0, pref-val 0, best, select
+  From: 3.3.3.3   AS-path 300, origin igp, MED 0, pref-val 0,
+                  not preferred for router ID
+
+结论：Best 在 2.2.2.2。前七位全部打平，最后比 Router ID，
+2.2.2.2 < 3.3.3.3，AR2 赢。
+
+★ 这一条本身就是结论：**两条路径完全等价时，胜负由 Router ID 决定，
+  和链路带宽、时延、物理距离没有任何关系。** 很多人第一反应是"最近的赢"，
+  BGP 不看这个。
+
+
+【第 2 步】等价性确认（后面所有步骤的前提）
+------------------------------------------------------------------------
+  AS_PATH 长度：1 vs 1        ✓ 平
+  Origin：      igp vs igp    ✓ 平
+  MED：         0 vs 0        ✓ 平
+  pref-val：    0 vs 0        ✓ 平
+
+四条全平。任何一条不平，后面改属性都会掺进别的因素。
+
+
+【第 3 步】MED：设了等于没设（这是本题最重要的"反例"）
+------------------------------------------------------------------------
+AR2 上（export 方向，建议对方从哪个门进来）：
+
+  route-policy emd100 permit node 10
+   apply cost 100
+  quit
+  bgp 200 / ipv4-family unicast
+   peer 1.1.1.1 route-policy emd100 export
+
+AR1 回显：
+
+  From: 2.2.2.2   AS-path 200, origin igp, MED 100, best, select
+  From: 3.3.3.3   AS-path 300, origin igp, MED 0, not preferred for router ID
+
+MED 已经变成 100（比 AR3 的 0 大了），但 **Best 纹丝不动**，
+判定理由还是 router ID，说明 MED 根本没进比较位。
+
+原因：AR1 的两条路径来自 **AS 200** 和 **AS 300**，属于两个**不同的相邻 AS**。
+BGP 规定 MED 只用于比较"同一个邻居 AS 给出的多个入口哪个更好"，
+跨相邻 AS 时直接跳过 MED，走到下一位。
+
+★ 结论不是"MED 没用"，而是"MED 只在同一相邻 AS 内有效"。
+  这也解释了真实网络里 MED 为什么只用来做"同一运营商多线出口"的流量调度。
+
+（做完撤销：undo peer 1.1.1.1 route-policy emd100 export + refresh）
+
+
+【第 4 步】Local_Pref（第 2 位）：本 AS 自己说了算
+------------------------------------------------------------------------
+AR1 上（import 方向，改的是"我自己怎么选"）：
+
+  route-policy lo200 permit node 10
+   apply local-preference 200
+  quit
+  bgp 100 / ipv4-family unicast
+   peer 3.3.3.3 route-policy lo200 import
+
+AR1 回显：
+
+  From: 3.3.3.3   AS-path 300, localpref 200, best, select, active
+                  Advertised to such 2 peers
+  From: 2.2.2.2   AS-path 200, pref-val 0, not preferred for Local_Pref
+                  Not advertised to any peer yet
+
+Best 从 2.2.2.2 切到 3.3.3.3，理由 not preferred for Local_Pref。
+第 2 位接管。
+
+两个附带现象值得记：
+  a) 2.2.2.2 那条变成 Not advertised —— 因为 BGP 只发布最优路由，
+     它被比下去了就不再往外发。
+  b) 3.3.3.3 那条 Advertised to 2 peers 里包含 3.3.3.3 自己 ——
+     AR1 把从 AR3 学来的路由又发回给 AR3，AR3 收到后发现 AS_PATH 里有
+     自己的 AS 号 300，判定环路直接丢弃。eBGP 防环就靠这个。
+
+
+【第 5 步】Preference_Value（第 1 位）：纯本机私有值
+------------------------------------------------------------------------
+AR1 的 bgp 视图里，peer 后面跟问号可以看到它：
+
+  [AR1-bgp]peer 2.2.2.2 ?
+    ...
+    preferred-value  Set route PrefVal to this peer
+    ...
+
+配置（不需要 route-policy，直接挂在邻居上）：
+
+  [AR1-bgp]peer 2.2.2.2 preferred-value 200
+
+AR1 回显：
+
+  From: 2.2.2.2   AS-path 200, pref-val 200, best, select
+  From: 3.3.3.3   AS-path 300, localpref 200, pref-val 0,
+                  not preferred for PrefVal
+
+Best 切回 2.2.2.2。关键看 AR3 那条：它的 localpref 还是 200
+（第 4 步的配置没撤），但 pref-val 是 0，**在第 1 位就输了，
+第 2 位的 200 根本没被拿来看**。
+
+★ 这是"优先级"三个字最直白的证据：
+  前一位分出胜负，后面所有属性一律作废，不管它多优。
+
+
+【第 6 步】AS_PATH（第 4 位）：比长度，不比数值
+------------------------------------------------------------------------
+先撤掉前面两条（undo peer 2.2.2.2 preferred-value
++ undo peer 3.3.3.3 route-policy lo200 import），确认回到第 1 步基线。
+
+AR2 上（export 方向，改的是"发出去长什么样"）：
+
+  route-policy AS4 permit node 10
+   apply as-path 200 200 200 additive
+  quit
+  bgp 200 / ipv4-family unicast
+   peer 1.1.1.1 route-policy AS4 export
+  quit / quit
+  refresh bgp all export
+
+AR2 上 display bgp routing-table peer 1.1.1.1 advertised-routes：
+
+  *> 8.8.8.0/24   2.2.2.2   0   0   200 200 200 200i
+
+AR1 回显：
+
+  From: 3.3.3.3   AS-path 300, origin igp, best, select, active
+  From: 2.2.2.2   AS-path 200 200 200 200, not preferred for AS-Path
+
+Best 切到 3.3.3.3。AR2 的路经长度被拉成 4，AR3 是 1，短的赢。
+
+★ 比的是**长度**，不是数值大小。300 数值比 200 大，但长度都是 1 时平手；
+  一旦长度不同，长度短的赢，跟 AS 号数值无关。
+
+★ 撤销策略 + refresh 后，Best 自动回到 2.2.2.2，理由恢复为 router ID。
+  这条对照很重要：属性一撤，优选跟着回退，不会卡死在某个出口。
+
+
+【第 7 步】Origin（第 5 位）：network 优于 import-route
+------------------------------------------------------------------------
+注意实验设计：必须让**本来就赢的那一方**变成 incomplete，
+否则它靠 Router ID 照样赢，你看到的胜负和 Origin 无关。
+
+AR2 上：
+
+  bgp 200 / ipv4-family unicast
+   undo network 8.8.8.0 255.255.255.0
+   import-route direct
+
+AR1 回显：
+
+  From: 3.3.3.3   AS-path 300, origin igp, best, select, active
+  From: 2.2.2.2   AS-path 200, origin incomplete, not preferred for Origin
+
+Best 切到 Router ID 更大的 3.3.3.3，理由 not preferred for Origin。
+第 5 位接管，第一次出现"Router ID 小的反而输"。
+
+三种 Origin 值：
+  i  (IGP)        用 network 宣告，路由表里有精确匹配的网段      → 最可信
+  e  (EGP)        老式 EGP 留下的，现在基本见不到
+  ?  (incomplete) 用 import-route 从直连/静态/OSPF 抓进来的     → 最不可信
+
+为什么这么排：network 宣告说明"这个网段在我表里真实存在、是我算出来的"；
+import-route 只是"我这儿有这么个网段"，具体怎么来的 BGP 不知道。
+来源说不清的路由，可信度排在后面。
+
+（做完恢复：undo import-route direct + network 8.8.8.0 255.255.255.0）
+
+
+六、对照表（本题最终产出）
+------------------------------------------------------------------------
+
+属性                 顺序  谁优                      会不会传给对端
+─────────────────────────────────────────────────────────────────────────
+Preference_Value     1     越大越优                  不会（纯本机，iBGP 也不带）
+Local_Preference     2     越大越优                  不会（仅 AS 内，eBGP 不带）
+AS_PATH              4     越短越优（比长度不比数值）  会（每过一个 AS 追加一个号）
+Origin               5     i > e > ?（incomplete）    会（随路由一起传）
+MED                  6     越小越优，缺失按 0 计       会，但只在同一相邻 AS 内比较
+
+各属性的实测证据（对应"我观察到的结果"一列）：
+
+  PrefVal   peer 2.2.2.2 设 200 后 Best 由 3.3.3.3 切回 2.2.2.2，
+            AR3 那条标 not preferred for PrefVal
+  LocalPref peer 3.3.3.3 挂 local-preference 200 import，Best 切到 3.3.3.3，
+            AR2 那条标 not preferred for Local_Pref
+  AS_PATH   AR2 export 加 as-path 200 200 200 additive，长度变 4，
+            Best 切到长度 1 的 3.3.3.3，标 not preferred for AS-Path
+  Origin    AR2 改 import-route 后 origin 变 incomplete，Best 切到
+            Router ID 更大的 3.3.3.3，标 not preferred for Origin
+  MED       AR2 出口设 cost 100 后选路不变（跨 AS 不比 MED）
+
+"会不会传给对端"的判断口诀：
+  属性是在描述"**我怎么看**这条路由"→ 不传（PrefVal、Local_Pref）
+  属性是在描述"**这条路由本身**"→ 传（AS_PATH、Origin、MED）
+
+
+七、踩过的坑（本题三个，全部真实发生）
+------------------------------------------------------------------------
+
+【坑 1】AS 号配错，邻居起不来，MsgRcvd 一直是 0
+  AR2/AR3 建 peer 时把 AR1 的 as-number 写成了 65001，而 AR1 实际是 100。
+  AR1 发出的 OPEN 报文写"我是 AS 100"，对端期望 65001，直接回 Notification 拒绝。
+  现象：AR1 上 2.2.2.2 停在 Active、3.3.3.3 停在 Idle，MsgRcvd = 0。
+
+  修法：AS 号不能直接改，必须 undo peer 后重建。
+  注意 undo peer 会**一起清掉** ebgp-max-hop / connect-interface / enable，
+  这三条必须重新配，否则改完还是起不来。
+  判断底层是否通：ping -a 1.1.1.1 2.2.2.2，通了才谈 BGP。
+
+【坑 2】策略挂错设备、挂错方向，把对方的本机路由搞没了
+  做 Local_Pref 时误在 **AR3** 上挂了 peer 1.1.1.1 route-policy lo200 import，
+  等于给"从 AR1 学来的路由"打了 LocPrf 200。
+  后果：AR3 自己 network 始发的 8.8.8.0 只有 * 没有 >，
+  按"只发布最优路由"规则，它不再向 AR1 通告，AR1 上直接少了一条路径。
+
+  现象：AR1 的 display bgp routing-table 8.8.8.0 只剩 1 条。
+  诊断：AR1 上 display bgp peer 看 AR3 那行 PrefRcv = 0。
+
+  ★ 记住这条：**"我明明配了 network，对方却收不到"的第一反应，
+    是去看本机 BGP 表里那条路由有没有 `>`，而不是去翻对方配置。**
+
+【坑 3】apply as-path 用错 AS 号会触发环路丢弃
+  拉长 AS_PATH 时如果用 100（AR1 自己的 AS），AR1 收到后判定环路直接丢弃，
+  现象是 AR2 那条突然消失、AR3 自动变成 best —— 看起来像"实验成功"，
+  其实是假象。正确做法是重复**发送方自己的 AS 号**（本题用 200）。
+  additive 也不能省，否则是覆盖，真实的来源 AS 号会被抹掉。
+
+
+八、结论
+------------------------------------------------------------------------
+
+1. 两条路径完全等价时，胜负由 Router ID 决定，与带宽、时延、距离无关。
+2. 属性按固定顺序逐位比较，**前一位分出胜负，后面全部作废**。
+   第 5 步 AR3 的 localpref 200 输给了 AR2 的 pref-val 200，就是证据。
+3. 做选路实验的铁律：**一次只让一个属性不同，其余全部打平**。
+   同时改两个，你无法证明是哪一个起的作用。
+4. MED 只在同一相邻 AS 内比较，跨 AS 时形同不存在；
+   想亲眼看到 MED 生效，必须让两个出口属于同一个 AS。
+5. 撤销属性后优选能自动回退，说明 BGP 每次都重新算一遍，
+   不存在"记住了上次的选择"这回事。
+
+========================================================================
+归档：E:\网络命令\第18题-BGP选路顺序验证-完整配置.txt
+前序：第 17 题 MED（双方属同一 AS 场景）→ 本题（跨 AS 场景对照）
+========================================================================

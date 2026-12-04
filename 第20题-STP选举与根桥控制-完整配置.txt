@@ -1,0 +1,322 @@
+================================================================
+第 20 题 · STP 选举与根桥控制（L2）完整实验记录
+================================================================
+设备    ：eNSP，S5700 × 3（LSW1 / LSW2 / LSW3），PC × 2
+STP 模式：MSTP（S5700 默认），只使用实例 0（CIST）
+时间    ：2026-12-04
+教材对应：《网络系统建设与运维（高级）》第 6 章 STP/RSTP/MSTP
+================================================================
+
+
+一、实验目标
+----------------------------------------------------------------
+1. 不靠背命令，靠"比较顺序"推演出整棵树：谁是根、谁是根端口、
+   哪个口被阻塞。
+2. 用三种手段把根桥挪三次（MAC 抽签 / root primary / priority 精确设值），
+   每次都要先写预测再验证。
+3. 用一个端口开销的改动，观察"一个变量翻动两条链路"的连锁反应。
+4. 验证 STP 的两个性质：
+   - 无状态：撤销配置后自动回退，不需要"恢复"命令
+   - 树的边数不变：阻塞口数 = 链路数 −（交换机数 − 1）
+5. 边缘端口与 BPDU 保护的配置位置与效果边界。
+
+
+二、拓扑与地址
+----------------------------------------------------------------
+        LSW1 ────────────── LSW2
+         │  ╲            ╱  │
+         │    ╲        ╱    │
+         │      ╲    ╱      │
+        PC1      LSW3      PC2
+
+连接关系（三角形，三条互联链路全部 Trunk 放行 VLAN 10）：
+
+  LSW1 GE0/0/1  ──  LSW2 GE0/0/1
+  LSW1 GE0/0/2  ──  LSW3 GE0/0/1
+  LSW2 GE0/0/2  ──  LSW3 GE0/0/2
+  LSW1 GE0/0/3  ──  PC1（access, VLAN 10）
+  LSW3 GE0/0/3  ──  PC2（access, VLAN 10）
+
+地址：
+  PC1  192.168.10.10/24
+  PC2  192.168.10.20/24
+
+三台交换机初始 BID（MAC 由 eNSP 自动生成，不可控）：
+  LSW3  32768.4c1f-cc0e-606a   ← MAC 最小
+  LSW2  32768.4c1f-cc82-2944
+  LSW1  32768.4c1f-ccfc-3b68   ← MAC 最大
+
+
+三、最终配置（save 后从设备实抓）
+----------------------------------------------------------------
+
+【LSW1】根桥，优先级 8192
+#
+sysname LSW1
+#
+undo info-center enable
+#
+vlan batch 10
+#
+stp instance 0 priority 8192
+stp bpdu-protection
+#
+interface GigabitEthernet0/0/1
+ port link-type trunk
+ port trunk allow-pass vlan 10
+#
+interface GigabitEthernet0/0/2
+ port link-type trunk
+ port trunk allow-pass vlan 10
+#
+interface GigabitEthernet0/0/3
+ port link-type access
+ port default vlan 10
+ stp edged-port enable
+#
+return
+
+
+【LSW2】非根桥，STP 全部保持默认
+#
+sysname LSW2
+#
+undo info-center enable
+#
+vlan batch 10
+#
+interface GigabitEthernet0/0/1
+ port link-type trunk
+ port trunk allow-pass vlan 10
+#
+interface GigabitEthernet0/0/2
+ port link-type trunk
+ port trunk allow-pass vlan 10
+#
+return
+
+
+【LSW3】非根桥
+#
+sysname LSW3
+#
+undo info-center enable
+#
+vlan batch 10
+#
+stp bpdu-protection
+#
+interface GigabitEthernet0/0/1
+ port link-type trunk
+ port trunk allow-pass vlan 10
+#
+interface GigabitEthernet0/0/2
+ port link-type trunk
+ port trunk allow-pass vlan 10
+#
+interface GigabitEthernet0/0/3
+ port link-type access
+ port default vlan 10
+ stp edged-port enable
+#
+return
+
+
+四、分步验证
+----------------------------------------------------------------
+
+■ 任务 0 · 基线（什么都不配）
+  三台优先级都是 32768 → 比 MAC → LSW3 的 cc0e 最小 → LSW3 当根。
+
+  LSW1  GE0/0/1  ALTE  DISCARDING    ← 被阻塞（朝 LSW2）
+  LSW1  GE0/0/2  ROOT  FORWARDING    ← 朝 LSW3
+  LSW2  GE0/0/1  ROOT  FORWARDING    ← 朝 LSW3
+  LSW2  GE0/0/2  DESI  FORWARDING
+  LSW3  自身为根，无根端口，两互联口全 DESI
+
+  关键一问：LSW1–LSW2 两端到根的开销都是 20000（都直连根桥），打平，
+  于是比 BID：LSW2 的 cc82 < LSW1 的 ccfc，指定端口归 LSW2，
+  LSW1 那端被阻塞。
+  → 结论：开销打平时，BID 小的一方拿指定端口。
+
+
+■ 任务 1 · 一条命令造根桥
+  在 LSW2 上：stp root primary   （优先级直接变 0）
+
+  配置落盘形态：stp instance 0 root primary
+  CIST Bridge : 0 .4c1f-cc82-2944
+
+  LSW1  GE0/0/1  ROOT  FORWARDING    ← 根端口搬到朝 LSW2 的口
+  LSW1  GE0/0/2  ALTE  DISCARDING    ← 阻塞搬到朝 LSW3 的口
+  LSW2  两个口全 DESI（根桥没有根端口）
+  LSW3  GE0/0/2  ROOT，ERPC 20000
+
+  结论：阻塞点换了链路（GE0/0/1 → GE0/0/2），但没换设备，还压在 LSW1 身上。
+  因为 LSW1 的 BID 三台最大，两次平手它都输。
+
+
+■ 任务 2 · 精确控制优先级
+  LSW2 上 undo stp root（优先级回 32768）
+  LSW1 上 stp priority 8192
+
+  LSW1 成为根桥，CIST Bridge : 8192.4c1f-ccfc-3b68，ERPC 0
+  LSW1  三个口全 DESI
+  LSW2  GE0/0/1  ROOT
+  LSW2  GE0/0/2  ALTE  DISCARDING    ← 阻塞落到 LSW2
+  LSW3  GE0/0/1  ROOT，GE0/0/2  DESI
+
+  为什么这次"BID 最大"没有拖累 LSW1？
+  → 优先级只在第 1 步（选根桥）用一次；BID 只在第 3 步、开销打平时做补充判据。
+  → 一旦成为根桥，就退出后续所有竞争，端口全部是指定端口，
+    根桥的端口不可能被阻塞。
+
+  小问题一：stp priority 4097 报 Error: Wrong parameter found at '^' position.
+  → 优先级字段 16 位，华为只用高 4 位，低 12 位保留（802.1D 的系统 ID 扩展）。
+    低 12 位能表示 4096 种值，所以步长是 2^12 = 4096：
+    0 / 4096 / 8192 / 12288 …… 61440，4097 落在保留位上，判定非法。
+
+  小问题二：8192 和 4096 在这题里有区别吗？
+  → 没有，都比 32768 小，第一步就赢。
+    工程上仍首选 0（root primary）或 4096（root secondary），
+    因为要留余量：设 8192 时，别人在另一台设 4096 就把根抢走了，
+    而且很难想到是这么被抢的。
+
+
+■ 任务 3 · 用端口开销搬根端口
+  在 LSW3 上：interface GE0/0/1 → stp cost 100000
+
+  LSW3  GE0/0/1  ALTE  DISCARDING    ← 原根端口让位
+  LSW3  GE0/0/2  ROOT  FORWARDING    ← 根端口搬到这里，ERPC 40000
+  LSW2  GE0/0/2  DESI  FORWARDING    ← 原 ALTE 被解除，升为指定端口
+  LSW1  三全 DESI，仍是根
+
+  一个变量翻动两条链路的因果链：
+  ① LSW3 换根端口：直连 100000 vs 绕 LSW2 20000+20000=40000 → 走绕路
+  ② LSW2–LSW3 链路"翻面"：一端成为根端口，另一端必须是指定端口，
+     于是 LSW2 的 GE0/0/2 从 ALTE 自动升成 DESI，阻塞解除
+  ③ LSW1–LSW3 链路"补上"阻塞：LSW3 的 GE0/0/1 失去根端口身份，
+     与 LSW1 争指定端口，LSW1 是根（开销 0）必胜 → LSW3 那端被阻塞
+
+  注意 ERPC = 40000，不是 20000：根路径开销是沿路累加，不是取最大那段。
+
+  撤销后：undo stp cost → 树自动回退到任务 2 的状态，
+  没有任何一条"恢复"命令，是 STP 重算出来的。
+
+
+■ 任务 4 · 断链观测
+  实验 A（断正在转发的链路）：LSW2 的 GE0/0/2 shutdown
+    - LSW3 根端口立刻跳到 GE0/0/1
+    - 原 ALTE 口约 15 秒后进入 FORWARDING
+    - 恢复链路后根端口自动回 GE0/0/2
+
+    15 秒说明什么：
+      老 STP（Listening 15s + Learning 15s）     = 30 秒
+      RSTP 正常（P/A 握手成功）                  < 1 秒
+      实测                                        = 15 秒
+    → 省掉了 Listening（状态从 5 个减到 3 个），但没吃到 P/A 的红利，
+      还在 Learning 里等满 15 秒。
+    → LSW3 的 GE0/0/1 显示 Point-to-point Active=true，条件满足，
+      所以是 eNSP 对 RSTP P/A 支持不完整，不是配置问题。真机是毫秒级。
+
+    自检判据：看到 DISCARDING → LEARNING → FORWARDING 就是走了计时器；
+              DISCARDING → FORWARDING 直接跳，才是 P/A 生效。
+
+  实验 B（断已阻塞的链路）：LSW3 的 GE0/0/1 shutdown
+    - PC1 到 PC2 不断（这条链路本来就不转发）
+    - Number of TC 仍会上涨（端口 down 也算拓扑变更）
+    - 树结构不变，只是冗余从 1 条降到 0 条
+
+
+■ 任务 5 · 边缘端口与 BPDU 保护
+  LSW1 / LSW3 各自的 GE0/0/3：
+    stp edged-port enable
+
+  验证：
+    display stp interface GigabitEthernet 0/0/3
+      Port Edged :Config=enabled / Active=enabled     ← 两台都通过
+
+  BPDU 保护是全局命令，不在接口视图：
+    [LSW3] stp bpdu-protection
+    （在 [LSW3-GigabitEthernet0/0/3] 下敲 stp ? 是看不到它的，
+      接口级只有 bpdu-filter / edged-port / root-protection / loop-protection）
+
+  生效后的表现（display stp brief）：
+    Protection 列从 NONE 变成 BPDU，只出现在边缘口上，互联口仍是 NONE。
+
+  设计意图：边缘口一旦收到 BPDU（说明有人私接了交换机），
+  立刻把端口 Error-Down，宁可断一个口，不让环成形。
+  真机上端口会显示 ERROR DOWN(bpdu-protection)，
+  默认不自动恢复，需要：
+    error-down auto-recovery cause bpdu-protection interval 30
+
+  另需分清两个只差一个词的特性：
+    bpdu-filter      收到 BPDU 当作没看见，照常转发（宽容，可能留环）
+    bpdu-protection  收到 BPDU 直接 Err-Down（严格，宁可断口）
+  两者互斥，同时配置时 filter 优先，protection 永不触发。
+
+
+五、对照表：根桥改变时阻塞点怎么走
+----------------------------------------------------------------
+  任务   根桥          阻塞位置              原因
+  ----   -----------   -------------------   ----------------------------
+   0     LSW3(抽签)    LSW1 GE0/0/1          LSW1 BID 最大，平局必输
+   1     LSW2(pri 0)   LSW1 GE0/0/2          同上，仍是 LSW1
+   2     LSW1(pri 8192) LSW2 GE0/0/2          LSW1 退赛后，剩两台 LSW2 的 BID 较大
+   3     LSW1           LSW3 GE0/0/1          开销改动让 LSW3 换了根端口
+
+  一句话规律：
+    阻塞点总是落在"非根桥的那两台里、BID 较大的那台"身上。
+
+  不变式（每次改完都能自检）：
+    阻塞口数量 = 链路数 −（交换机数 − 1）
+    本例：3 − (3 − 1) = 1
+    多于 1 个 → 有链路没参与计算（Trunk 未放行 / 端口 down）
+    等于 0 个 → 环没破开，马上要广播风暴
+
+
+六、踩过的坑
+----------------------------------------------------------------
+1. LSW1 配置整台丢失
+   现象：sysname 回到默认 Huawei，没有 vlan/trunk/stp priority，
+         根桥偷偷换回 LSW3，任务 3 的开销配置看起来"没生效"。
+   原因：设备被重新拖入拓扑或恢复出厂，而之前没有 save。
+   教训：改完就 save。这一条已经在第 19 题（NSSA）栽过一次。
+
+2. eNSP 的 RSTP P/A 握手不生效
+   现象：断链后收敛要 15 秒，而不是毫秒级。
+   排查：链路 Active=true（点到点条件满足），问题在模拟器实现。
+   教训："RSTP 很快"是有条件的，要会用端口状态跳变判断走了哪条路径。
+
+3. eNSP 的 bpdu-protection 不执行 Err-Down
+   实测：全局开了 stp bpdu-protection，把互联口 GE0/0/2 临时设成边缘口，
+         它确实收到了 3 个 BPDU，但端口仍是 UP，Protection Type 保持 None。
+   结论：模拟器只实现了"配置面"（Protection 列变 BPDU、BPDU-Protection:Enabled），
+         没实现"行为面"（收到 BPDU 后 Err-Down）。
+   处理：实验网里只以 Protection 列和 Port Edged 状态作为验收依据；
+         真实 Err-Down 现象需上真机验证。
+   注意：互联口设边缘口是危险配置，验完必须 undo。
+
+4. 8192 不是"安全值"
+   设 8192 只是赢了默认的 32768，别人设 4096 就抢走根桥。
+   要控根就用 0，备用核心用 4096，两大类之外不要用中间值去赌。
+
+
+七、结论
+----------------------------------------------------------------
+1. STP 的选举是三步串行的：选根桥（优先级 → MAC）→ 选根端口
+   （根路径开销 → 对端 BID → 对端端口 ID → 本端端口 ID）→ 选指定端口。
+   前一步分出胜负，后面的比较项全部作废。
+2. 根桥一旦产生就退出后续竞争，它的所有端口都是指定端口，
+   永远不会被阻塞。所以"BID 最大"这个劣势只在非根桥身上才发作。
+3. STP 是无状态的：每次收 BPDU 都重算，撤销配置后自动回到原树，
+   不需要任何"恢复"命令。不要把 BGP 的 refresh 经验套过来。
+4. 改一个端口的开销可能同时翻动两条链路（一条松开、一条收紧），
+   因为"一端是根端口 → 另一端必须是指定端口"是硬约束。
+5. 树的形状由比较结果决定，不由拓扑"设计"决定。工程上必须手工
+   指定根桥（0 / 4096 两级），不能靠 MAC 抽签。
+6. 边缘端口省掉的是 Discarding 和 Learning 两段等待；
+   它必须配 bpdu-protection 才安全，否则私接交换机会把环带回来。
+7. 验证 STP 改动是否"配对了"，最快的自检是数阻塞口：
+   必须等于 链路数 −（交换机数 − 1）。
+
+================================================================
